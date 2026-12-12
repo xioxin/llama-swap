@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
 	"github.com/mostlygeek/llama-swap/internal/capcompat"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/docagent"
@@ -185,6 +186,16 @@ func newTestServer(local router.LocalRouter, peer router.PeerRouter) *Server {
 
 // newTestServerWithConfig is newTestServer with a caller-supplied config, for
 // tests that exercise config-driven middleware wiring in routes().
+// mustAuthHooks builds cfg's auth chain the way New does, for tests that
+// assemble a Server by hand.
+func mustAuthHooks(cfg config.Config) []auth.Hook {
+	hooks, err := auth.NewHooks(cfg.EffectiveAuth(), nil)
+	if err != nil {
+		panic(err)
+	}
+	return hooks
+}
+
 func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer router.PeerRouter) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	logs := logmon.NewGroup(io.Discard, true, true, true)
@@ -195,6 +206,7 @@ func newTestServerWithConfig(cfg config.Config, local router.LocalRouter, peer r
 	}
 	s := &Server{
 		cfg:         cfg,
+		authHooks:   mustAuthHooks(cfg),
 		logs:        logs,
 		inflight:    newInflightTracker(),
 		metrics:     newMetricsMonitor(proxylog, 0, 0, st),
@@ -567,26 +579,49 @@ func TestServer_Running(t *testing.T) {
 	}
 }
 
+// TestServer_Preload verifies preload success follows the model's process
+// state rather than the upstream's response to GET /.
 func TestServer_Preload(t *testing.T) {
-	local := newStubRouter([]string{"m1"}, "ok")
-	s := newTestServer(local, newStubRouter(nil, ""))
-	s.cfg = config.Config{Hooks: config.HooksConfig{
-		OnStartup: config.HookOnStartup{Preload: []string{"m1"}},
-	}}
+	tests := []struct {
+		name    string
+		status  int
+		state   process.ProcessState
+		success bool
+	}{
+		{"ready, upstream has no route for /", http.StatusNotFound, process.StateReady, true},
+		{"ready, upstream serves /", http.StatusOK, process.StateReady, true},
+		{"failed to start", http.StatusBadGateway, "", false},
+		{"not ready", http.StatusOK, process.StateStarting, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			local := newStubRouter([]string{"m1"}, "")
+			local.serveHTTP = func(w http.ResponseWriter, r *http.Request) {
+				if tt.state != "" {
+					local.running = map[string]process.ProcessState{"m1": tt.state}
+				}
+				w.WriteHeader(tt.status)
+			}
+			s := newTestServer(local, newStubRouter(nil, ""))
+			s.cfg = config.Config{Hooks: config.HooksConfig{
+				OnStartup: config.HookOnStartup{Preload: []string{"m1"}},
+			}}
 
-	got := make(chan swaputil.ModelPreloadedEvent, 1)
-	cancel := event.On(func(e swaputil.ModelPreloadedEvent) { got <- e })
-	defer cancel()
+			got := make(chan swaputil.ModelPreloadedEvent, 1)
+			cancel := event.On(func(e swaputil.ModelPreloadedEvent) { got <- e })
+			defer cancel()
 
-	s.startPreload()
+			s.startPreload()
 
-	select {
-	case e := <-got:
-		if e.ModelName != "m1" || !e.Success {
-			t.Errorf("event=%+v want {ModelName:m1 Success:true}", e)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("preload event not received")
+			select {
+			case e := <-got:
+				if e.ModelName != "m1" || e.Success != tt.success {
+					t.Errorf("event=%+v want {ModelName:m1 Success:%v}", e, tt.success)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("preload event not received")
+			}
+		})
 	}
 }
 

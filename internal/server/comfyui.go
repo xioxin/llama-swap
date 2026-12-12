@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/process"
 	"github.com/mostlygeek/llama-swap/internal/swaputil"
@@ -97,6 +99,11 @@ func (s *Server) serveComfyUI(w http.ResponseWriter, r *http.Request, dedicated 
 		ModelID:  config.ComfyUIModelID,
 		Metadata: make(map[string]string),
 	}))
+	if !auth.Has(r, grant.Model(config.ComfyUIModelID)) {
+		s.logs.ProxyLogs.Infof("forbidden: %s %s: model %s not granted", r.Method, r.URL.Path, config.ComfyUIModelID)
+		swaputil.SendResponse(w, r, http.StatusForbidden, "forbidden: model not allowed: "+config.ComfyUIModelID)
+		return
+	}
 
 	// Direct (non-submit) requests are served to ComfyUI without ever evicting
 	// another model: they may START ComfyUI into available headroom and hold the
@@ -125,7 +132,7 @@ func (s *Server) serveComfyUI(w http.ResponseWriter, r *http.Request, dedicated 
 			return
 		}
 		if s.cfg.ComfyUI != nil && s.cfg.ComfyUI.StartEvicts {
-			s.serveLocal(w, r) // scheduler may swap to make room
+			s.routePassthrough(w, r, config.ComfyUIModelID) // scheduler may swap to make room
 			return
 		}
 		if p, ok := s.local.EnsureDirect(config.ComfyUIModelID, r.Context()); ok {
@@ -148,6 +155,16 @@ func (s *Server) serveComfyUI(w http.ResponseWriter, r *http.Request, dedicated 
 		}
 	}
 
+	// This submit is a passthrough: read the body before queueing so a client
+	// that hangs up while waiting for a swap is noticed (#1415).
+	if err := readPassthroughBody(r, s.cfg.MaxRequestBodyBytes()); err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		swaputil.SendResponse(w, r, http.StatusBadRequest, "error reading request body: "+err.Error())
+		return
+	}
+
 	// Bound how long a submit may sit in the swap queue. On timeout the request
 	// context is cancelled, which prunes the queued entry and lets the client
 	// retry instead of hanging forever behind a stuck swap.
@@ -157,7 +174,7 @@ func (s *Server) serveComfyUI(w http.ResponseWriter, r *http.Request, dedicated 
 		r = r.WithContext(ctx)
 	}
 	recorder := wrapComfySubmit(w)
-	s.serveLocal(recorder, r)
+	s.routePassthrough(recorder, r, config.ComfyUIModelID)
 	if !recorder.WroteHeader() {
 		// The queue wait timed out (or the client left) before the request
 		// reached ComfyUI: report 503 so the submit is visibly rejected rather

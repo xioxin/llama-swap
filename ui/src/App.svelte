@@ -11,7 +11,7 @@
   import { Separator } from "$lib/components/ui/separator/index.js";
   import * as Select from "$lib/components/ui/select/index.js";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu/index.js";
-  import { Check, ChevronDown, Loader2, Pause, Play } from "@lucide/svelte";
+  import { Check, ChevronDown, FlaskConical, Loader2, Pause, Play } from "@lucide/svelte";
   import {
     activeProfile,
     checkPerformanceEnabled,
@@ -23,7 +23,7 @@
     setActiveProfile,
     pendingProfileSwitch,
   } from "./stores/api";
-  import { initScreenWidth, initSystemThemeListener, isDarkMode, themeName, appTitle, connectionState } from "./stores/theme";
+  import { initScreenWidth } from "./stores/theme";
   import { currentRoute } from "./stores/route";
   import { selectedPlaygroundTab, playgroundTabs } from "./stores/playground";
   import { sidebarOpen, sidebarWidth } from "./stores/sidebar";
@@ -122,21 +122,6 @@
     currentRoute.set(loc ?? (typeof route === "string" ? route : "/"));
   }
 
-  $effect(() => {
-    document.documentElement.classList.toggle("dark", $isDarkMode);
-  });
-
-  $effect(() => {
-    const el = document.documentElement;
-    if ($themeName === "default") el.removeAttribute("data-theme");
-    else el.setAttribute("data-theme", $themeName);
-  });
-
-  $effect(() => {
-    const icon = $connectionState === "connecting" ? "\u{1F7E1}" : $connectionState === "connected" ? "\u{1F7E2}" : "\u{1F534}";
-    document.title = `${icon} ${$appTitle}`;
-  });
-
   // Playground and Help are always mounted (rather than routed) so they keep
   // their state when the user navigates away -- a chat that is still streaming
   // survives a look at the logs. Both are still lazy-loaded on app start so
@@ -152,7 +137,6 @@
 
   onMount(() => {
     const cleanupScreenWidth = initScreenWidth();
-    const cleanupSystemTheme = initSystemThemeListener();
     enableAPIEvents(true);
     checkPerformanceEnabled();
     import("./routes/Playground.svelte").then((m) => {
@@ -164,7 +148,6 @@
 
     return () => {
       cleanupScreenWidth();
-      cleanupSystemTheme();
       enableAPIEvents(false);
     };
   });
@@ -236,6 +219,21 @@
           <h2 class="hidden truncate pb-0 text-sm font-semibold sm:block">{sectionTitle}</h2>
         {:else}
           <h2 class="truncate pb-0 text-sm font-semibold">{sectionTitle}</h2>
+          {#if $currentRoute === "/performance"}
+            <a
+              href="https://github.com/mostlygeek/llama-swap/discussions/771"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Performance monitoring is experimental. Share feedback in discussion #771."
+              class="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400"
+            >
+              <FlaskConical class="size-3.5" aria-label="Experimental" />
+              <!-- icon only on the narrowest screens, so the profile selector fits -->
+              <span class="hidden min-[400px]:inline"
+                >Experimental<span class="hidden sm:inline">, please share feedback</span></span
+              >
+            </a>
+          {/if}
         {/if}
         {#if $profiles.length > 0}
           <div class="ml-auto flex items-center gap-2">

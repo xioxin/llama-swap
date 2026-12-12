@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mostlygeek/llama-swap/internal/auth"
+	"github.com/mostlygeek/llama-swap/internal/auth/grant"
 	"github.com/mostlygeek/llama-swap/internal/config"
 	"github.com/mostlygeek/llama-swap/internal/event"
 	"github.com/mostlygeek/llama-swap/internal/hint"
@@ -29,7 +31,9 @@ type modelRecord struct {
 	ContextLength       int            `json:"context_length,omitempty"`
 	ContextWindow       int            `json:"context_window,omitempty"`
 	Meta                map[string]any `json:"meta,omitempty"`
-	Status              map[string]any `json:"status"`
+	// Status is the lifecycle state of a process llama-swap manages. Peer
+	// models have none, so it is omitted for them.
+	Status map[string]any `json:"status,omitempty"`
 }
 
 // renderCapabilities converts a model's capabilities config into additional
@@ -114,7 +118,8 @@ func contains(ss []string, s string) bool {
 }
 
 // handleListModels serves the OpenAI-compatible model listing: local models
-// (with optional aliases) plus peer models.
+// (with optional aliases) plus peer models. It lists only what the request's
+// model grants let it use, so a client's model picker matches its key.
 func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 	created := time.Now().Unix()
 	data := make([]modelRecord, 0, len(s.cfg.Models)+len(s.cfg.Selectors))
@@ -142,7 +147,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			OwnedBy:     "llama-swap",
 			Name:        strings.TrimSpace(name),
 			Description: strings.TrimSpace(description),
-			Status:      map[string]any{"value": status},
+		}
+		if status != "" {
+			rec.Status = map[string]any{"value": status}
 		}
 		rec.Architecture, rec.Capabilities, rec.SupportedParameters, rec.ContextLength = renderCapabilities(caps)
 		// context_window mirrors context_length for OpenAI-compatible gateways
@@ -179,6 +186,20 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		if mc.Unlisted {
 			continue
 		}
+		// A profile can pin the model and each alias to a different model,
+		// so each name is checked on its own.
+		listModel := s.modelNameGranted(r, id)
+		var aliases []string
+		if s.cfg.IncludeAliasesInList {
+			for _, alias := range mc.Aliases {
+				if alias := strings.TrimSpace(alias); alias != "" && s.modelNameGranted(r, alias) {
+					aliases = append(aliases, alias)
+				}
+			}
+		}
+		if !listModel && len(aliases) == 0 {
+			continue
+		}
 		status := modelStatus(id)
 		internalMetadata := map[string]any{"type": "model"}
 		if len(mc.Aliases) > 0 {
@@ -191,26 +212,24 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		if upstream != hint.Unknown {
 			internalMetadata["upstream"] = string(upstream)
 		}
-		data = append(data, newRecord(id, mc.Name, mc.Description, mc.Metadata, caps, status, internalMetadata))
+		if listModel {
+			data = append(data, newRecord(id, mc.Name, mc.Description, mc.Metadata, caps, status, internalMetadata))
+		}
 
-		if s.cfg.IncludeAliasesInList {
-			for _, alias := range mc.Aliases {
-				if alias := strings.TrimSpace(alias); alias != "" {
-					aliasMetadata := map[string]any{"type": "alias", "modelID": id}
-					if upstream != hint.Unknown {
-						aliasMetadata["upstream"] = string(upstream)
-					}
-					data = append(data, newRecord(
-						alias,
-						mc.Name,
-						mc.Description,
-						mc.Metadata,
-						caps,
-						status,
-						aliasMetadata,
-					))
-				}
+		for _, alias := range aliases {
+			aliasMetadata := map[string]any{"type": "alias", "modelID": id}
+			if upstream != hint.Unknown {
+				aliasMetadata["upstream"] = string(upstream)
 			}
+			data = append(data, newRecord(
+				alias,
+				mc.Name,
+				mc.Description,
+				mc.Metadata,
+				caps,
+				status,
+				aliasMetadata,
+			))
 		}
 	}
 
@@ -221,6 +240,9 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			if resolvedPeer, resolvedModel, found := s.cfg.ResolvePeerModel(modelID); found &&
 				resolvedPeer == peerID && resolvedModel == modelID {
 				modelIDs[modelID] = struct{}{}
+			}
+			if !s.modelNameGranted(r, fqn) {
+				continue
 			}
 			if record, ok := s.cfg.PeerModelRecord(peerID, modelID); ok {
 				if rec, ok := peerCatalogRecord(fqn, peerID, modelID, record, created); ok {
@@ -234,7 +256,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 				"",
 				nil,
 				config.ModelCapConfig{},
-				"unloaded",
+				"",
 				map[string]any{"type": "peer", "peerID": peerID},
 			))
 		}
@@ -245,7 +267,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		modelIDs[selectorID] = struct{}{}
-		if selector.Unlisted {
+		if selector.Unlisted || !s.modelNameGranted(r, selectorID) {
 			continue
 		}
 		status := "unloaded"
@@ -288,7 +310,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 			if target == "" {
 				continue
 			}
-			if _, shadowsModel := modelIDs[pin]; shadowsModel {
+			if _, shadowsModel := modelIDs[pin]; shadowsModel || !s.modelNameGranted(r, pin) {
 				continue
 			}
 			data = append(data, newRecord(
@@ -392,6 +414,11 @@ func (d *discardResponseWriter) WriteHeader(status int) {
 // startPreload fires a background GET / at every model named in
 // Hooks.OnStartup.Preload so they are warm before the first real request.
 // Preload names are already resolved to real model IDs by config loading.
+//
+// The GET / only triggers the swap. Success is judged by whether the model's
+// process reached StateReady, not by the upstream's response: many upstreams
+// (llama-server built without its web UI, kokoro-fastapi, ...) answer "/"
+// with 404 even though they are up and serving.
 func (s *Server) startPreload() {
 	models := s.cfg.Hooks.OnStartup.Preload
 	if len(models) == 0 {
@@ -415,27 +442,18 @@ func (s *Server) startPreload() {
 			}
 			req = req.WithContext(swaputil.SetContext(req.Context(), swaputil.ReqContextData{Model: modelID, ModelID: modelID, Metadata: make(map[string]string)}))
 
+			// Not through route: preload is internal and carries no
+			// auth.Identity, so the grant check would refuse it.
 			dw := &discardResponseWriter{status: http.StatusOK}
 			s.local.ServeHTTP(dw, req)
 
-			success := dw.status < http.StatusBadRequest
+			success := s.local.RunningModels()[modelID] == process.StateReady
 			if !success {
-				s.logs.ProxyLogs.Errorf("failed to preload model %s: status %d", modelID, dw.status)
+				s.logs.ProxyLogs.Errorf("failed to preload model %s: not ready (status %d)", modelID, dw.status)
 			}
 			event.Emit(swaputil.ModelPreloadedEvent{ModelName: modelID, Success: success})
 		}
 	}()
-}
-
-// handleMetrics serves Prometheus-format performance metrics. Returns 503 when
-// performance monitoring is disabled.
-func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if s.perf == nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte("# performance monitor not available\n"))
-		return
-	}
-	s.perf.MetricsHandler().ServeHTTP(w, r)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -534,14 +552,7 @@ func (s *Server) handleUpstream(w http.ResponseWriter, r *http.Request) {
 		break
 	}
 
-	switch {
-	case s.local.Handles(modelID):
-		s.serveLocal(w, r)
-	case s.peer.Handles(modelID):
-		s.peer.ServeHTTP(w, r)
-	default:
-		swaputil.SendResponse(w, r, http.StatusNotFound, "no router for model "+modelID)
-	}
+	s.routePassthrough(w, r, modelID)
 }
 
 // peerCatalogRecord builds the /v1/models entry for a peer model from the
@@ -575,9 +586,8 @@ func peerCatalogRecord(fqn, peerID, modelID string, record map[string]any, creat
 	if rec.ContextWindow == 0 {
 		rec.ContextWindow = rec.ContextLength
 	}
-	if rec.Status == nil {
-		rec.Status = map[string]any{"value": "unloaded"}
-	}
+	// The peer's status is a stale snapshot from its last catalog fetch.
+	rec.Status = nil
 
 	// Keep the peer's custom metadata but drop fields that describe the
 	// model in the peer's own namespace.
@@ -598,4 +608,40 @@ func peerCatalogRecord(fqn, peerID, modelID string, record map[string]any, creat
 	}
 	rec.Meta["llamaswap"] = llamaSwap
 	return rec, true
+}
+
+// modelNameGranted reports whether r may use the model a client asks for by
+// name, checked against the ID Server.route would check: the active
+// profile's pin applied, then a selector's, an alias's model, a peer model's
+// fully qualified name. A pin selector always picks its first target; any
+// other selector counts when any of its targets does.
+func (s *Server) modelNameGranted(r *http.Request, name string) bool {
+	if profile, ok := s.cfg.Profiles[s.ActiveProfile()]; ok {
+		if target := profile.Pins[name]; target != "" {
+			name = target
+		}
+	}
+	if selector, ok := s.cfg.Selectors[name]; ok {
+		targets := selector.Targets
+		if selector.Strategy == config.SelectorStrategyPin && len(targets) > 0 {
+			targets = targets[:1]
+		}
+		for _, target := range targets {
+			if auth.Has(r, grant.Model(s.grantedModelID(target))) {
+				return true
+			}
+		}
+		return false
+	}
+	return auth.Has(r, grant.Model(s.grantedModelID(name)))
+}
+
+func (s *Server) grantedModelID(name string) string {
+	if real, ok := s.cfg.RealModelName(name); ok {
+		return real
+	}
+	if peerID, peerModel, ok := s.cfg.ResolvePeerModel(name); ok {
+		return config.PeerModelFQN(peerID, peerModel)
+	}
+	return name
 }

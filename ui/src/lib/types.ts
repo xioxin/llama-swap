@@ -69,6 +69,8 @@ export interface TokenMetrics {
   cache_tokens: number;
   draft_tokens: number;
   draft_acc_tokens: number;
+  /** Speculative decoding rounds; only some servers report it (-1 unknown). */
+  draft_rounds: number;
   input_tokens: number;
   output_tokens: number;
   prompt_per_second: number;
@@ -219,44 +221,33 @@ export interface UIConfig {
   };
 }
 
-export interface NetIOStat {
+/** A device in the /api/performance payload. */
+export interface PerfDevice {
+  id: string;
+  kind: "system" | "cpu" | "net" | "gpu" | string;
+  index: number;
   name: string;
-  bytes_recv: number;
-  bytes_sent: number;
 }
 
-export interface SysStat {
-  timestamp: string;
-  cpu_util_per_core: number[];
-  mem_total_mb: number;
-  mem_used_mb: number;
-  mem_free_mb: number;
-  swap_total_mb: number;
-  swap_used_mb: number;
-  load_avg_1: number;
-  load_avg_5: number;
-  load_avg_15: number;
-  net_io: NetIOStat[];
+/** One metric of one device over time; t is unix ms. */
+export interface PerfSeries {
+  device: string;
+  metric: string;
+  unit: "" | "percent" | "bytes" | "celsius" | "watts" | string;
+  source: string;
+  t: number[];
+  v: number[];
 }
 
-export interface GpuStat {
-  timestamp: string;
-  id: number;
-  name: string;
-  uuid: string;
-  temp_c: number;
-  vram_temp_c: number;
-  gpu_util_pct: number;
-  mem_util_pct: number;
-  mem_used_mb: number;
-  mem_total_mb: number;
-  fan_speed_pct: number;
-  power_draw_w: number;
-}
-
+/** With enabled false (monitoring is off) the other fields are missing. */
 export interface PerformanceResponse {
-  sys_stats: SysStat[];
-  gpu_stats: GpuStat[];
+  enabled: boolean;
+  /** server time, unix ms */
+  now: number;
+  devices: PerfDevice[];
+  series: PerfSeries[];
+  /** monitors paused until a model is loaded (unless disableIdlePause) */
+  waitingForModel?: string[];
 }
 
 export interface APIEventEnvelope {
@@ -264,23 +255,72 @@ export interface APIEventEnvelope {
   data: string;
 }
 
-export interface HistogramData {
-  bins: number[];
-  min: number;
-  max: number;
-  binSize: number;
-  p99: number;
-  p95: number;
-  p50: number;
+export type ActivityWindow = "1h" | "12h" | "24h" | "7d" | "30d";
+
+export interface ActivityUsage {
+  requests: number;
+  http_errors: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_tokens: number;
 }
 
-export interface ActivityStatsData {
-  total_requests: number;
-  total_input_tokens: number;
-  total_output_tokens: number;
-  total_cache_tokens: number;
-  prompt_histogram: HistogramData | null;
-  gen_histogram: HistogramData | null;
+export interface RecordedActivityModel {
+  id: string;
+  peer_id?: string;
+}
+
+export interface ActivityOverview {
+  start: number;
+  end: number;
+  bucket_seconds: number;
+  buckets: (ActivityUsage & { start: number })[];
+  hourly_tokens?: (ActivityUsage & { start: number })[];
+  models: (ActivityUsage & { model: string })[];
+  recorded_models: RecordedActivityModel[];
+}
+
+export interface ActivityTokenRatio {
+  numerator: number;
+  denominator: number;
+}
+
+export interface ActivityLatency {
+  samples: number;
+  p50_ms: number;
+  p95_ms: number;
+}
+
+export interface ActivityDiagnosticValues {
+  cache: ActivityTokenRatio;
+  draft: ActivityTokenRatio;
+  reasoning: ActivityTokenRatio;
+  latency: ActivityLatency | null;
+}
+
+export interface ActivitySpeed {
+  samples: number;
+  p10: number;
+  p50: number;
+  p90: number;
+}
+
+export interface ActivityStatusGroup {
+  label: string;
+  requests: number;
+  errors: Record<string, number>;
+}
+
+export interface ActivityDiagnostics {
+  start: number;
+  end: number;
+  bucket_seconds: number;
+  buckets: (ActivityDiagnosticValues & { start: number })[];
+  models: (ActivityDiagnosticValues & { model: string })[];
+  prompt_sizes: { min_tokens: number; prefill: ActivitySpeed; decode: ActivitySpeed }[];
+  routes: ActivityStatusGroup[];
+  tasks: ActivityStatusGroup[];
+  recorded_models: RecordedActivityModel[];
 }
 
 export interface VersionInfo {

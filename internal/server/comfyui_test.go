@@ -224,6 +224,7 @@ func TestServer_HandleComfyUI_UsesAuthentication(t *testing.T) {
 		RequiredAPIKeys: []string{"secret"},
 		Models:          map[string]config.ModelConfig{config.ComfyUIModelID: {}},
 	}
+	s.authHooks = mustAuthHooks(s.cfg)
 	s.routes()
 
 	w := httptest.NewRecorder()
@@ -408,6 +409,7 @@ func TestServer_ServeComfyUIPort_UsesAuthentication(t *testing.T) {
 		RequiredAPIKeys: []string{"secret"},
 		Models:          map[string]config.ModelConfig{config.ComfyUIModelID: {}},
 	}
+	s.authHooks = mustAuthHooks(s.cfg)
 	s.routes()
 
 	// The dedicated port serves the same ComfyUI model, so it enforces the

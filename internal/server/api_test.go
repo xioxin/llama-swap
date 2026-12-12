@@ -156,6 +156,9 @@ func TestServer_HandleListModels_Status(t *testing.T) {
 	statuses := map[string]string{}
 	for _, m := range resp.Data {
 		statuses[m.ID], _ = m.Status["value"].(string)
+		if m.ID == "peer1/remote-model" && m.Status != nil {
+			t.Errorf("peer1/remote-model status = %v, want omitted", m.Status)
+		}
 	}
 
 	if statuses["loaded-model"] != "loaded" {
@@ -167,8 +170,8 @@ func TestServer_HandleListModels_Status(t *testing.T) {
 	if statuses["unloaded-model"] != "unloaded" {
 		t.Errorf("unloaded-model status = %q, want unloaded", statuses["unloaded-model"])
 	}
-	if statuses["peer1/remote-model"] != "unloaded" {
-		t.Errorf("peer1/remote-model status = %q, want unloaded", statuses["peer1/remote-model"])
+	if _, ok := statuses["peer1/remote-model"]; !ok {
+		t.Errorf("peer1/remote-model missing from list")
 	}
 }
 
@@ -348,12 +351,13 @@ func upstreamMetricsServer(t *testing.T, response string) *Server {
 	logs := logmon.NewGroup(io.Discard, true, true, true)
 	proxylog := logs.ProxyLogs
 	s := &Server{
-		cfg:      cfg,
-		logs:     logs,
-		inflight: newInflightTracker(),
-		metrics:  newTestMetricsMonitor(t, proxylog, 10, 0),
-		local:    newStubRouter([]string{"m1"}, response),
-		peer:     newStubRouter(nil, ""),
+		cfg:       cfg,
+		authHooks: mustAuthHooks(cfg),
+		logs:      logs,
+		inflight:  newInflightTracker(),
+		metrics:   newTestMetricsMonitor(t, proxylog, 10, 0),
+		local:     newStubRouter([]string{"m1"}, response),
+		peer:      newStubRouter(nil, ""),
 	}
 	s.routes()
 	return s
@@ -601,12 +605,13 @@ func upstreamInflightServer(t *testing.T, local *stubRouter, mc config.ModelConf
 	logs := logmon.NewGroup(io.Discard, true, true, true)
 	proxylog := logs.ProxyLogs
 	s := &Server{
-		cfg:      cfg,
-		logs:     logs,
-		inflight: newInflightTracker(),
-		metrics:  newTestMetricsMonitor(t, proxylog, 10, 0),
-		local:    local,
-		peer:     newStubRouter(nil, ""),
+		cfg:       cfg,
+		authHooks: mustAuthHooks(cfg),
+		logs:      logs,
+		inflight:  newInflightTracker(),
+		metrics:   newTestMetricsMonitor(t, proxylog, 10, 0),
+		local:     local,
+		peer:      newStubRouter(nil, ""),
 	}
 	s.routes()
 	return s

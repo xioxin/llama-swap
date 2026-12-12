@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { ActivityLogEntry, InflightRequestEntry, CaptureEnvelope } from "../lib/types";
-  import { cancelInflightRequest, getCapture, uiConfig } from "../stores/api";
+  import { cancelInflightRequest, deleteCapture, getCapture, uiConfig } from "../stores/api";
   import { persistentStore } from "../stores/persistent";
   import { flip } from "svelte/animate";
   import { tick } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import CaptureDialog from "./CaptureDialog.svelte";
   import ComfyCaptureDialog from "./ComfyCaptureDialog.svelte";
   import {
@@ -48,7 +49,7 @@
   import MiddleEllipsis from "./activity-table/MiddleEllipsis.svelte";
   import SourceCell from "./activity-table/SourceCell.svelte";
   import ExportDialog from "./activity-table/ExportDialog.svelte";
-  import { buildActivityMarkdown, formatDrafted } from "../lib/activityExport";
+  import { buildActivityMarkdown, formatDrafted, formatPerRound } from "../lib/activityExport";
   import { elementToPngBlob } from "../lib/tableImage";
   import { formatDuration, formatSpeed, formatRelativeTime } from "../lib/format";
   import { formatBytes, liveElapsedMs, requestHeader, sessionID } from "../lib/inflight";
@@ -129,6 +130,8 @@
       { id: "prompt", label: "Prompt", defaultVisible: true },
       { id: "generated", label: "Generated", defaultVisible: true },
       { id: "drafted", label: "Drafted", defaultVisible: false },
+      { id: "draft_acc_per_round", label: "Accepted/Round", defaultVisible: false },
+      { id: "draft_per_round", label: "Drafted/Round", defaultVisible: false },
       { id: "prompt_speed", label: "Prefill", defaultVisible: true },
       { id: "gen_speed", label: "Decode", defaultVisible: true },
       { id: "duration", label: "Duration", defaultVisible: true },
@@ -308,11 +311,30 @@
     loadingCaptureId = entry.id;
     const capture = await getCapture(entry.capture_id);
     loadingCaptureId = null;
+    if (!capture) {
+      // Pruned, or deleted from another tab since this row was fetched.
+      deletedCaptureIds.add(entry.capture_id);
+      return;
+    }
     // The dialog's Summary tab reads the activity record; keep the row that was
     // clicked rather than re-looking it up, since rows refresh underneath.
     selectedActivity = entry;
     selectedCapture = capture;
     dialogOpen = true;
+  }
+
+  // Rows come from the parent and refresh on their own schedule, so hide a
+  // deleted capture's View button here until the next refresh drops it.
+  const deletedCaptureIds = new SvelteSet<string>();
+
+  async function deleteSelectedCapture() {
+    const id = selectedActivity?.capture_id;
+    if (!id) return;
+    await deleteCapture(id);
+    deletedCaptureIds.add(id);
+    // The user may have closed this dialog and opened another capture while
+    // the delete was in flight.
+    if (selectedActivity?.capture_id === id) closeDialog();
   }
 
   function closeDialog() {
@@ -473,6 +495,34 @@
           formatDrafted(row.original.tokens.draft_tokens, row.original.tokens.draft_acc_tokens),
       },
       {
+        id: "draft_acc_per_round",
+        accessorFn: (row) =>
+          row.tokens.draft_rounds > 0
+            ? row.tokens.draft_acc_tokens / row.tokens.draft_rounds
+            : -1,
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "Accepted/Round",
+            tooltip:
+              "accepted draft tokens per speculative decoding round (only servers that report rounds fill this)",
+          }),
+        cell: ({ row }) =>
+          formatPerRound(row.original.tokens.draft_acc_tokens, row.original.tokens.draft_rounds),
+      },
+      {
+        id: "draft_per_round",
+        accessorFn: (row) =>
+          row.tokens.draft_rounds > 0 ? row.tokens.draft_tokens / row.tokens.draft_rounds : -1,
+        header: () =>
+          renderComponent(HeaderLabel, {
+            label: "Drafted/Round",
+            tooltip:
+              "drafted tokens per speculative decoding round (only servers that report rounds fill this)",
+          }),
+        cell: ({ row }) =>
+          formatPerRound(row.original.tokens.draft_tokens, row.original.tokens.draft_rounds),
+      },
+      {
         id: "prompt_speed",
         accessorFn: (row) => row.tokens.prompt_per_second,
         header: "Prefill",
@@ -496,7 +546,9 @@
         enableSorting: false,
         cell: ({ row }) =>
           renderComponent(ViewCaptureButton, {
-            hasCapture: row.original.has_capture,
+            hasCapture:
+              row.original.has_capture &&
+              !deletedCaptureIds.has(row.original.capture_id ?? ""),
             loading: loadingCaptureId === row.original.id,
             onclick: () => viewCapture(row.original),
           }),
@@ -1061,6 +1113,7 @@
     capture={selectedCapture.payload}
     open={dialogOpen}
     onclose={closeDialog}
+    ondelete={deleteSelectedCapture}
   />
 {:else}
   <CaptureDialog
@@ -1068,6 +1121,7 @@
     activity={selectedActivity}
     open={dialogOpen}
     onclose={closeDialog}
+    ondelete={deleteSelectedCapture}
   />
 {/if}
 

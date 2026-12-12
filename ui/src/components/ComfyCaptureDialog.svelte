@@ -2,6 +2,7 @@
   import type { ComfyCapture, ComfyOutput } from "../lib/types";
   import { Button } from "$lib/components/ui/button/index.js";
   import * as Dialog from "$lib/components/ui/dialog/index.js";
+  import { Trash2 } from "@lucide/svelte";
   import { copyText } from "../lib/clipboard";
   import { formatDuration } from "../lib/format";
   import { apiUrl } from "../lib/apiPath";
@@ -11,11 +12,29 @@
     capture: ComfyCapture | null;
     open: boolean;
     onclose: () => void;
+    /** Deletes the capture; the dialog shows its error if it throws. */
+    ondelete?: () => Promise<void>;
   }
 
-  let { capture, open, onclose }: Props = $props();
+  let { capture, open, onclose, ondelete }: Props = $props();
 
   let contentEl = $state<HTMLElement | null>(null);
+  let confirmingDelete = $state(false);
+  let deleting = $state(false);
+  let deleteError = $state("");
+
+  async function confirmDelete() {
+    if (!ondelete) return;
+    deleting = true;
+    deleteError = "";
+    try {
+      await ondelete();
+    } catch (e) {
+      deleteError = e instanceof Error ? e.message : String(e);
+    } finally {
+      deleting = false;
+    }
+  }
 
   // The server stamps rooted /api/comfy/view URLs on each output. Re-attach a
   // reverse proxy's path prefix when the UI is mounted under one.
@@ -185,6 +204,27 @@
             {comfyBadge.label}
           </span>
         </Dialog.Title>
+        {#if ondelete}
+          <div class="ml-auto flex items-center gap-2">
+            {#if deleteError}
+              <span class="text-sm text-destructive">{deleteError}</span>
+            {/if}
+            {#if confirmingDelete}
+              <span class="text-sm text-muted-foreground">Delete this capture?</span>
+              <Button variant="destructive" size="sm" onclick={confirmDelete} disabled={deleting}>
+                {deleting ? "Deleting..." : "Delete"}
+              </Button>
+              <Button variant="outline" size="sm" onclick={() => (confirmingDelete = false)} disabled={deleting}>
+                Cancel
+              </Button>
+            {:else}
+              <Button variant="outline" size="sm" onclick={() => (confirmingDelete = true)}>
+                <Trash2 />
+                Delete
+              </Button>
+            {/if}
+          </div>
+        {/if}
       </Dialog.Header>
 
       <!-- Tabs -->
